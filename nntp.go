@@ -498,6 +498,23 @@ func (c *Conn) OverviewReader(begin, end int) (*bufio.Reader, error) {
 	return c.r, nil
 }
 
+// OverviewReaderCompressed is like OverviewReader but requests compressed
+// overview data via the unstandardized XZVER command. It supports the
+// yEnc-framed deflate variant documented by Astraweb and the binary
+// zlib-stream variant used by Diablo-based servers.
+// The returned reader yields the decompressed body - including the terminating
+// "." line - so the contract matches the uncompressed variant exactly.
+func (c *Conn) OverviewReaderCompressed(begin, end int) (*bufio.Reader, error) {
+	if _, _, err := c.cmd(224, "XZVER %d-%d", begin, end); err != nil {
+		return nil, err
+	}
+	reader, err := newCompressedOverviewReader(c.r)
+	if err != nil {
+		return nil, err
+	}
+	return bufio.NewReaderSize(reader, 128*1024), nil
+}
+
 // parseGroups is used to parse a list of group states.
 func parseGroups(lines []string) ([]*Group, error) {
 	res := make([]*Group, 0)
