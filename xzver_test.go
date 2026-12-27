@@ -266,3 +266,96 @@ func TestOverviewReaderCompressedRejectsInvalidRawStream(t *testing.T) {
 		t.Fatal("expected invalid compressed stream error")
 	}
 }
+
+// long answers arrive as several independent yEnc blocks, each with its own
+// =ybegin header, deflate stream and CRC; only the last block is followed
+// by the plaintext terminator
+func yencMultiBlockResponse(t *testing.T, payloads [][]byte) []byte {
+	t.Helper()
+	var out bytes.Buffer
+	out.WriteString("224 compressed data follows\r\n")
+	for _, payload := range payloads {
+		out.WriteString("=ybegin line=128 size=-1\r\n")
+		out.Write(yencForTest(payload))
+		fmt.Fprintf(&out, "=yend crc=%08x\r\n", crc32.ChecksumIEEE(payload))
+	}
+	out.WriteString(".\r\n")
+	return out.Bytes()
+}
+
+func TestOverviewReaderCompressedYEncMultiBlock(t *testing.T) {
+	row1 := "1\ttest subject one\tposter@example.org\t22 Dec 2026 12:00:00 +0000\t<1@example.org>\t\t123\t10\r\n"
+	row2 := "2\ttest subject two\tposter@example.org\t22 Dec 2026 12:01:00 +0000\t<2@example.org>\t\t456\t20\r\n"
+	row3 := "3\ttest subject three\tposter@example.org\t22 Dec 2026 12:02:00 +0000\t<3@example.org>\t\t789\t30\r\n"
+	payload := row1 + row2 + row3
+
+	tests := []struct {
+		name   string
+		blocks [][]byte
+	}{
+		{
+			name: "two blocks row aligned",
+			blocks: [][]byte{
+				deflateForTest(t, []byte(row1+row2)),
+				deflateForTest(t, []byte(row3)),
+			},
+		},
+		{
+			name: "three blocks",
+			blocks: [][]byte{
+				deflateForTest(t, []byte(row1)),
+				deflateForTest(t, []byte(row2)),
+				deflateForTest(t, []byte(row3)),
+			},
+		},
+		{
+			name: "row split across blocks",
+			blocks: [][]byte{
+				deflateForTest(t, []byte(row1+row2[:len(row2)/2])),
+				deflateForTest(t, []byte(row2[len(row2)/2:]+row3)),
+			},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			response := append(yencMultiBlockResponse(t, tt.blocks), xzverTestDateResponse...)
+			conn, _ := xzverTestConn(t, response)
+			got, err := readXZVEROverview(t, conn)
+			if err != nil {
+				t.Fatalf("reading multi-block compressed overview: %v", err)
+			}
+			if want := payload + ".\r\n"; got != want {
+				t.Fatalf("wrong overview data\ngot:  %q\nwant: %q", got, want)
+			}
+			if _, err := conn.Date(); err != nil {
+				t.Fatalf("connection is not synchronized after multi-block response: %v", err)
+			}
+		})
+	}
+}
+
+// the CRC of each block must be validated individually
+func TestOverviewReaderCompressedYEncMultiBlockCRCError(t *testing.T) {
+	row := "1\tsubject\tposter@example.org\t22 Dec 2026 12:00:00 +0000\t<1@example.org>\t\t123\t10\r\n"
+	good := deflateForTest(t, []byte(row))
+
+	var out bytes.Buffer
+	out.WriteString("224 compressed data follows\r\n")
+	out.WriteString("=ybegin line=128 size=-1\r\n")
+	out.Write(yencForTest(good))
+	fmt.Fprintf(&out, "=yend crc=%08x\r\n", crc32.ChecksumIEEE(good))
+	out.WriteString("=ybegin line=128 size=-1\r\n")
+	out.Write(yencForTest(good))
+	out.WriteString("=yend crc=deadbeef\r\n")
+	out.WriteString(".\r\n")
+
+	conn, _ := xzverTestConn(t, out.Bytes())
+	reader, err := conn.OverviewReaderCompressed(1, 2)
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if _, err := io.ReadAll(reader); err == nil {
+		t.Fatal("expected a CRC error for the corrupted second block")
+	}
+}

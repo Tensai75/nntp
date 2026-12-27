@@ -43,15 +43,13 @@ func newCompressedOverviewReader(wire *bufio.Reader) (*compressedOverviewReader,
 	}
 
 	if bytes.Equal(magic, []byte(xzverYBegin)) {
-		yenc := newYEncCompressedReader(wire)
-		compressed := bufio.NewReaderSize(yenc, 32*1024)
+		chain := newYEncBlockChainReader(wire)
 		// The yEnc-framed Astraweb dialect carries raw deflate data. Do not
 		// sniff for a zlib header here: a raw deflate stream can legitimately
 		// start with bytes that satisfy the zlib header checksum, making the
 		// two formats fundamentally ambiguous without out-of-band knowledge.
-		inflate := flate.NewReader(compressed)
-		stream := newCompressedOverviewStream(wire, xzverFormatYEnc, inflate)
-		stream.transport = compressed
+		stream := newCompressedOverviewStream(wire, xzverFormatYEnc, chain)
+		stream.transport = chain
 		return stream, nil
 	}
 
@@ -192,6 +190,100 @@ func consumeNNTPDotLine(r *bufio.Reader) error {
 	return nil
 }
 
+// yEncBlockChainReader concatenates the inflated payloads of a possibly
+// multi-block yEnc-framed compressed response. Servers split long answers
+// into independent blocks (for example one block per 10,000 articles), each
+// with its own =ybegin header, deflate stream and CRC checksum; only after
+// the last block does the plaintext NNTP terminator follow. It implements
+// io.ReadCloser so it can serve as the inflation layer of the overview
+// reader, and draining it consumes all remaining blocks in order.
+type yEncBlockChainReader struct {
+	wire           *bufio.Reader
+	transport      *yEncCompressedReader
+	buffered       *bufio.Reader
+	inflate        io.ReadCloser
+	headerConsumed bool
+	finished       bool
+}
+
+func newYEncBlockChainReader(wire *bufio.Reader) *yEncBlockChainReader {
+	return &yEncBlockChainReader{wire: wire}
+}
+
+func (c *yEncBlockChainReader) Read(p []byte) (int, error) {
+	for {
+		if c.finished {
+			return 0, io.EOF
+		}
+		if c.inflate == nil {
+			c.startBlock()
+		}
+		n, err := c.inflate.Read(p)
+		if n > 0 {
+			return n, nil
+		}
+		if err != io.EOF {
+			return 0, err
+		}
+		if err := c.endBlock(); err != nil {
+			return 0, err
+		}
+	}
+}
+
+// startBlock begins decoding the next yEnc block. For continuation blocks the
+// =ybegin line has already been consumed by endBlock.
+func (c *yEncBlockChainReader) startBlock() {
+	c.transport = newYEncCompressedReader(c.wire)
+	c.transport.headerRead = c.headerConsumed
+	c.headerConsumed = false
+	c.buffered = bufio.NewReaderSize(c.transport, 32*1024)
+	c.inflate = flate.NewReader(c.buffered)
+}
+
+// endBlock finishes the current block and decides how the response continues:
+// a dot line ends the answer, another =ybegin starts the next block.
+func (c *yEncBlockChainReader) endBlock() error {
+	if err := c.inflate.Close(); err != nil {
+		return err
+	}
+	c.inflate = nil
+	// drain the rest of the compressed bitstream of this block. Deflate
+	// terminates before its input reaches EOF, so the final bytes may still
+	// sit inside the reader pipeline; draining also validates the block CRC.
+	if _, err := io.Copy(io.Discard, c.buffered); err != nil {
+		return err
+	}
+
+	line, err := c.wire.ReadBytes('\n')
+	if err != nil {
+		if err == io.EOF {
+			err = io.ErrUnexpectedEOF
+		}
+		c.finished = true
+		return err
+	}
+	trimmed := bytes.TrimRight(line, "\r\n")
+	if bytes.Equal(trimmed, []byte(".")) {
+		c.finished = true
+		return nil
+	}
+	if bytes.HasPrefix(trimmed, []byte(xzverYBegin)) {
+		c.headerConsumed = true
+		return nil
+	}
+	c.finished = true
+	return ProtocolError("expected NNTP terminator or next yEnc block after compressed overview data")
+}
+
+// Close closes the flate reader of the block currently in flight, if any.
+func (c *yEncBlockChainReader) Close() error {
+	if c.inflate != nil {
+		return c.inflate.Close()
+	}
+	return nil
+}
+
 // yEncCompressedReader decodes the yEnc-framed compressed payload used by the
 // original XZVER/XZHDR implementations. It consumes the =yend line and the
 // plaintext NNTP terminator before reporting EOF, so a fully consumed response
@@ -266,7 +358,11 @@ func (r *yEncCompressedReader) finish(endLine []byte) error {
 	if expected, ok := yEncCRC(endLine); ok && expected != r.crc {
 		return ProtocolError("XZVER yEnc CRC mismatch")
 	}
-	return consumeNNTPDotLine(r.wire)
+	// the plaintext NNTP terminator is not consumed here: long answers are
+	// split into several independent yEnc blocks, so the next line may be
+	// another =ybegin instead of the terminator. The block chain reader
+	// owning the wire makes that decision.
+	return nil
 }
 
 func yEncCRC(endLine []byte) (uint32, bool) {
