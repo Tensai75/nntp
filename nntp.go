@@ -277,7 +277,7 @@ func (c *Conn) SetWriteDeadline(t time.Time) error {
 // readStrings reads a list of strings from the NNTP connection,
 // stopping at a line containing only a . (Convenience method for
 // LIST, etc.)
-func (c *Conn) readStrings() ([]string, error) {
+func (c *Conn) ReadStrings() ([]string, error) {
 	var sv []string
 	for {
 		line, err := c.r.ReadString('\n')
@@ -363,7 +363,7 @@ func (c *Conn) NewGroups(since time.Time) ([]*Group, error) {
 }
 
 func (c *Conn) readGroups() ([]*Group, error) {
-	lines, err := c.readStrings()
+	lines, err := c.ReadStrings()
 	if err != nil {
 		return nil, err
 	}
@@ -377,7 +377,7 @@ func (c *Conn) NewNews(group string, since time.Time) ([]string, error) {
 		return nil, err
 	}
 
-	id, err := c.readStrings()
+	id, err := c.ReadStrings()
 	if err != nil {
 		return nil, err
 	}
@@ -411,12 +411,12 @@ type MessageOverview struct {
 // Overview returns overviews of all messages in the current group with message number between
 // begin and end, inclusive.
 func (c *Conn) Overview(begin, end int) ([]MessageOverview, error) {
-	if code, _, err := c.cmd(224, "OVER %d-%d", begin, end); err != nil {
+	if code, _, err := c.cmd(22, "OVER %d-%d", begin, end); err != nil {
 		// if error is "500 Unknown Command" (correct response according to RFC 3977), or
 		// if error is "400 Unrecognized command" or (wrong response sent by newshositng, eweka, tweaknews and maybe others...)
 		// try the XOVER command
 		if code == 500 || code == 400 {
-			if _, _, err := c.cmd(224, "XOVER %d-%d", begin, end); err != nil {
+			if _, _, err := c.cmd(22, "XOVER %d-%d", begin, end); err != nil {
 				return nil, err
 			}
 		} else {
@@ -424,7 +424,53 @@ func (c *Conn) Overview(begin, end int) ([]MessageOverview, error) {
 		}
 	}
 
-	lines, err := c.readStrings()
+	lines, err := c.ReadStrings()
+	if err != nil {
+		return nil, err
+	}
+
+	result := make([]MessageOverview, 0, len(lines))
+	for _, line := range lines {
+		overview, err := ParseOverviewLine(line)
+		if err != nil {
+			return nil, err
+		}
+		result = append(result, overview)
+	}
+	return result, nil
+}
+
+// Over returns overviews of all messages in the current group with message number between
+// begin and end, inclusive. Over uses the OVER command without fallback to XOVER.
+func (c *Conn) Over(begin, end int) ([]MessageOverview, error) {
+	if _, _, err := c.cmd(22, "OVER %d-%d", begin, end); err != nil {
+		return nil, err
+	}
+
+	lines, err := c.ReadStrings()
+	if err != nil {
+		return nil, err
+	}
+
+	result := make([]MessageOverview, 0, len(lines))
+	for _, line := range lines {
+		overview, err := ParseOverviewLine(line)
+		if err != nil {
+			return nil, err
+		}
+		result = append(result, overview)
+	}
+	return result, nil
+}
+
+// XOver returns overviews of all messages in the current group with message number between
+// begin and end, inclusive. XOver uses the XOVER command.
+func (c *Conn) XOver(begin, end int) ([]MessageOverview, error) {
+	if _, _, err := c.cmd(22, "XOVER %d-%d", begin, end); err != nil {
+		return nil, err
+	}
+
+	lines, err := c.ReadStrings()
 	if err != nil {
 		return nil, err
 	}
@@ -483,17 +529,100 @@ func ParseOverviewLine(line string) (MessageOverview, error) {
 // Overview returns a reader for overviews of all messages in the current group with message number between
 // begin and end, inclusive.
 func (c *Conn) OverviewReader(begin, end int) (*bufio.Reader, error) {
-	if code, _, err := c.cmd(224, "OVER %d-%d", begin, end); err != nil {
+	if code, _, err := c.cmd(22, "OVER %d-%d", begin, end); err != nil {
 		// if error is "500 Unknown Command" (correct response according to RFC 3977), or
 		// if error is "400 Unrecognized command" or (wrong response sent by newshositng, eweka, tweaknews and maybe others...)
 		// try the XOVER command
 		if code == 500 || code == 400 {
-			if _, _, err := c.cmd(224, "XOVER %d-%d", begin, end); err != nil {
+			if _, _, err := c.cmd(22, "XOVER %d-%d", begin, end); err != nil {
 				return nil, err
 			}
 		} else {
 			return nil, err
 		}
+	}
+	return c.r, nil
+}
+
+// OverReader returns a reader for overviews of all messages in the current group with message number between
+// begin and end, inclusive. OverReader uses the OVER command without fallback to XOVER.
+func (c *Conn) OverReader(begin, end int) (*bufio.Reader, error) {
+	if _, _, err := c.cmd(22, "OVER %d-%d", begin, end); err != nil {
+		return nil, err
+	}
+	return c.r, nil
+}
+
+// XOverReader returns a reader for overviews of all messages in the current group with message number between
+// begin and end, inclusive. XOverReader uses the XOVER command.
+func (c *Conn) XOverReader(begin, end int) (*bufio.Reader, error) {
+	if _, _, err := c.cmd(22, "XOVER %d-%d", begin, end); err != nil {
+		return nil, err
+	}
+	return c.r, nil
+}
+
+// HDRResult represents the result of an HDR or XHDR command, containing the message number and the header value.
+type HDRResult struct {
+	Number int
+	Value  string
+}
+
+// parseHDR parses lines returned by HDR or XHDR commands into HDRResult structs.
+func parseHDR(lines []string) ([]*HDRResult, error) {
+	res := make([]*HDRResult, 0, len(lines))
+	for _, line := range lines {
+		ss := strings.SplitN(strings.TrimSpace(line), " ", 2)
+		if len(ss) < 2 {
+			return nil, ProtocolError("short HDR line: " + line)
+		}
+		num, err := strconv.Atoi(ss[0])
+		if err != nil {
+			return nil, ProtocolError("bad number in line: " + line)
+		}
+		res = append(res, &HDRResult{num, ss[1]})
+	}
+	return res, nil
+}
+
+// HDR retrieves the specified header for messages in the given range.
+// It returns a slice of HDRResult containing the message number and header value.
+func (c *Conn) HDR(header string, begin, end int) ([]*HDRResult, error) {
+	if _, _, err := c.cmd(22, "HDR %s %d-%d", header, begin, end); err != nil {
+		return nil, err
+	}
+	lines, err := c.ReadStrings()
+	if err != nil {
+		return nil, err
+	}
+	return parseHDR(lines)
+}
+
+// XHDR retrieves the specified header for messages in the given range.
+// It returns a slice of HDRResult containing the message number and header value.
+func (c *Conn) XHDR(header string, begin, end int) ([]*HDRResult, error) {
+	if _, _, err := c.cmd(22, "XHDR %s %d-%d", header, begin, end); err != nil {
+		return nil, err
+	}
+	lines, err := c.ReadStrings()
+	if err != nil {
+		return nil, err
+	}
+	return parseHDR(lines)
+}
+
+// HDRReader returns a reader for the specified header for messages in the given range. It uses the HDR command.
+func (c *Conn) HDRReader(header string, begin, end int) (*bufio.Reader, error) {
+	if _, _, err := c.cmd(22, "HDR %s %d-%d", header, begin, end); err != nil {
+		return nil, err
+	}
+	return c.r, nil
+}
+
+// XHDRReader returns a reader for the specified header for messages in the given range. It uses the XHDR command.
+func (c *Conn) XHDRReader(header string, begin, end int) (*bufio.Reader, error) {
+	if _, _, err := c.cmd(22, "XHDR %s %d-%d", header, begin, end); err != nil {
+		return nil, err
 	}
 	return c.r, nil
 }
@@ -525,7 +654,7 @@ func (c *Conn) Capabilities() ([]string, error) {
 	if _, _, err := c.cmd(101, "CAPABILITIES"); err != nil {
 		return nil, err
 	}
-	return c.readStrings()
+	return c.ReadStrings()
 }
 
 // Date returns the current time on the server.
@@ -562,7 +691,7 @@ func (c *Conn) List(a ...string) ([]string, error) {
 	if _, _, err := c.cmd(215, cmd); err != nil {
 		return nil, err
 	}
-	return c.readStrings()
+	return c.ReadStrings()
 }
 
 // Group changes the current group.
